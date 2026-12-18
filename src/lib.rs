@@ -102,14 +102,23 @@ impl Project {
             result["error"] = json!("missing");
             return result;
         }
-        if let Some(status) = self.git(&["status", "--porcelain=v1", "--branch", "-uno"]) {
+        if let Some(status) = self.git(&[
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "--untracked-files=normal",
+        ]) {
+            // Keep branch and changes in one snapshot. Git prefixes an unborn
+            // branch with a status message, which isn't part of the ref name.
             let mut lines = status.lines();
-            result["branch"] = json!(lines.next().unwrap_or("").trim_start_matches("## "));
-            let changes = self
-                .git(&["status", "--porcelain=v1", "--untracked-files=normal"])
-                .unwrap_or_default();
-            result["changes"] = json!(changes.lines().take(100).collect::<Vec<_>>());
-            result["count"] = json!(changes.lines().count());
+            let header = lines.next().unwrap_or("").trim_start_matches("## ");
+            let branch = header
+                .strip_prefix("No commits yet on ")
+                .or_else(|| header.strip_prefix("Initial commit on "))
+                .unwrap_or(header);
+            result["branch"] = json!(branch);
+            result["changes"] = json!(lines.clone().take(100).collect::<Vec<_>>());
+            result["count"] = json!(lines.count());
             result["log"] = json!(self
                 .git(&["log", "-7", "--no-show-signature", "--format=%h  %cs  %s"])
                 .unwrap_or_default()
@@ -177,14 +186,37 @@ mod tests {
         };
         assert!(!p.valid());
         assert!(cmd("git")
-            .arg("init")
+            .args(["init", "-b", "feature/first"])
             .arg(&p.path)
             .output()
             .unwrap()
             .status
             .success());
         std::fs::write(d.path().join("sample.txt"), "test").unwrap();
-        assert_eq!(p.inspect(0, false)["count"], 1)
+        let initial = p.inspect(0, false);
+        assert_eq!(initial["branch"], "feature/first");
+        assert_eq!(initial["count"], 1);
+        assert_eq!(initial["changes"][0], "?? sample.txt");
+        assert!(p.git(&["add", "sample.txt"]).is_some());
+        assert!(p
+            .git(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Initial"
+            ])
+            .is_some());
+        let clean = p.inspect(0, false);
+        assert_eq!(clean["branch"], "feature/first");
+        assert_eq!(clean["count"], 0);
+        std::fs::write(d.path().join("sample.txt"), "changed").unwrap();
+        let changed = p.inspect(0, false);
+        assert_eq!(changed["changes"][0], " M sample.txt");
+        assert_eq!(changed["count"], 1);
     }
     #[test]
     fn stopped() {
